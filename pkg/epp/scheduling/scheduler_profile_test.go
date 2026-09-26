@@ -18,6 +18,7 @@ package scheduling
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -30,6 +31,7 @@ import (
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -987,6 +989,133 @@ func TestRunWithCombinerOverride(t *testing.T) {
 	// The combiner assigns 0.9 regardless of the scorer's 0.5*1 weighted sum.
 	if pickerPlugin.WinnerEndpointScore != 0.9 {
 		t.Errorf("expected combiner-produced score 0.9, got %v", pickerPlugin.WinnerEndpointScore)
+	}
+}
+
+// emptyCombiner excludes every endpoint, as the CEL combiner does when its
+// expression errors on all of them (e.g. a referenced data[] key is missing).
+type emptyCombiner struct {
+	typedName fwkplugin.TypedName
+}
+
+func (c *emptyCombiner) TypedName() fwkplugin.TypedName { return c.typedName }
+
+func (c *emptyCombiner) Combine(_ context.Context, _ []fwksched.ScorerResult,
+	_ []fwksched.Endpoint,
+) map[fwksched.Endpoint]float64 {
+	return map[fwksched.Endpoint]float64{}
+}
+
+// subsetCombiner scores only the endpoints it was configured with, excluding
+// the rest. It models partial CEL exclusion.
+type subsetCombiner struct {
+	typedName fwkplugin.TypedName
+	names     map[string]float64
+}
+
+func (c *subsetCombiner) TypedName() fwkplugin.TypedName { return c.typedName }
+
+func (c *subsetCombiner) Combine(_ context.Context, _ []fwksched.ScorerResult,
+	endpoints []fwksched.Endpoint,
+) map[fwksched.Endpoint]float64 {
+	out := make(map[fwksched.Endpoint]float64)
+	for _, e := range endpoints {
+		if score, ok := c.names[e.GetMetadata().ID.Name]; ok {
+			out[e] = score
+		}
+	}
+	return out
+}
+
+// TestRunEmptyCombinedResult verifies that a combiner excluding every endpoint
+// fails the profile run instead of picking from an empty candidate set.
+func TestRunEmptyCombinedResult(t *testing.T) {
+	pickerPlugin := &testPlugin{TypeRes: "picker", PickRes: k8stypes.NamespacedName{Name: "pod1"}}
+
+	profile := NewSchedulerProfile().
+		WithScorers(NewWeightedScorer(&testPlugin{TypeRes: "scorer", ScoreRes: 0.5}, 1)).
+		WithPicker(pickerPlugin).
+		WithCombiner(&emptyCombiner{typedName: fwkplugin.TypedName{Type: "empty", Name: "empty"}})
+
+	input := []fwksched.Endpoint{
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, nil, nil),
+	}
+	request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+	result, err := profile.Run(context.Background(), request, input)
+	if err == nil {
+		t.Fatalf("expected error for empty combined result, got result %+v", result)
+	}
+	var ecoded errcommon.Error
+	if !errors.As(err, &ecoded) || ecoded.Code != errcommon.Internal {
+		t.Errorf("expected Internal error, got %v", err)
+	}
+	if pickerPlugin.PickCallCount != 0 {
+		t.Errorf("picker must not run on empty combined result, ran %d times", pickerPlugin.PickCallCount)
+	}
+}
+
+// TestRunPartialExclusionSucceeds verifies that excluding only some endpoints
+// still picks from the survivors.
+func TestRunPartialExclusionSucceeds(t *testing.T) {
+	pickerPlugin := &testPlugin{TypeRes: "picker", PickRes: k8stypes.NamespacedName{Name: "pod1"}}
+
+	profile := NewSchedulerProfile().
+		WithScorers(NewWeightedScorer(&testPlugin{TypeRes: "scorer", ScoreRes: 0.5}, 1)).
+		WithPicker(pickerPlugin).
+		WithCombiner(&subsetCombiner{
+			typedName: fwkplugin.TypedName{Type: "subset", Name: "subset"},
+			names:     map[string]float64{"pod1": 0.7},
+		})
+
+	input := []fwksched.Endpoint{
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, nil, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, nil, nil),
+	}
+	request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+	result, err := profile.Run(context.Background(), request, input)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.TargetEndpoints) != 1 || result.TargetEndpoints[0].GetMetadata().ID.Name != "pod1" {
+		t.Errorf("expected pod1 picked from survivors, got %+v", result.TargetEndpoints)
+	}
+}
+
+// inflightOnlyEndpoint carries live in-flight load but no per-request
+// UncachedRequestTokens, the state left behind when the token producer fails
+// and the in-flight producer never runs.
+func inflightOnlyEndpoint(name string) fwksched.Endpoint {
+	attrs := fwkdl.NewAttributes()
+	attrs.Put(attrconcurrency.InFlightLoadDataKey.String(),
+		&attrconcurrency.InFlightLoad{Tokens: 100, Requests: 2})
+	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, nil, attrs)
+}
+
+// TestRunCelAllExcludedMissingSignal reproduces the over-context failure: the
+// expression references tokens_uncached, no endpoint has it, every endpoint is
+// excluded, and the run must fail instead of returning an empty pick.
+func TestRunCelAllExcludedMissingSignal(t *testing.T) {
+	combiner, err := celcombiner.NewCombiner("cel", celcombiner.Parameters{
+		Expression: "data['inflight-load-producer']['tokens_uncached'] * " +
+			"(data['inflight-load-producer']['tokens_inflight'] + data['inflight-load-producer']['tokens_uncached'])",
+	})
+	if err != nil {
+		t.Fatalf("failed to build combiner: %v", err)
+	}
+
+	profile := NewSchedulerProfile().
+		WithCombiner(combiner).
+		WithPicker(minscore.NewMinScorePicker(1))
+	request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+	result, err := profile.Run(context.Background(), request, []fwksched.Endpoint{
+		inflightOnlyEndpoint("pod1"),
+		inflightOnlyEndpoint("pod2"),
+	})
+	if err == nil {
+		t.Fatalf("expected error when CEL excludes all endpoints, got result %+v", result)
 	}
 }
 

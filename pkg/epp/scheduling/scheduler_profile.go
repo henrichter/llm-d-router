@@ -155,6 +155,10 @@ func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceR
 		combiner = defaultWeightedSumCombiner
 	}
 	combinedScorePerEndpoint := combiner.Combine(ctx, scorerResults, endpoints)
+	if len(combinedScorePerEndpoint) == 0 {
+		log.FromContext(ctx).Info("Combiner excluded all endpoints", "candidateEndpoints", len(endpoints))
+		return nil, errcommon.Error{Code: errcommon.Internal, Msg: "combiner excluded all endpoints for the given request"}
+	}
 
 	result := p.runPickerPlugin(ctx, request, combinedScorePerEndpoint)
 
